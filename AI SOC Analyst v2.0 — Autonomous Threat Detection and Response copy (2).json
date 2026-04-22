@@ -1,0 +1,1017 @@
+{
+  "name": "AI SOC Analyst v2.0 — Autonomous Threat Detection and Response copy",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "security-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "dd7aee0a-7cc9-4584-b8ef-b1d053bc500b",
+      "name": "Receive Security Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        912,
+        608
+      ],
+      "webhookId": "27e16397-03fd-48be-9012-c8e06cf2a401"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst normalized = [];\nfor (const item of items) {\n  const d = item.json;\n  let event = {\n    event_id: d.event_id || d.id || d.requestId || ('evt_' + Date.now() + '_' + Math.random().toString(36).substr(2,9)),\n    timestamp: d.timestamp || d.time || d['@timestamp'] || d.eventTime || new Date().toISOString(),\n    source_ip: d.source_ip || d.ip || d.clientIp || d.sourceIPAddress || d.remote_addr || 'unknown',\n    destination_ip: d.destination_ip || d.dest_ip || d.serverIp || null,\n    source_port: d.source_port || d.port || null,\n    destination_port: d.destination_port || d.dest_port || null,\n    protocol: d.protocol || d.proto || 'TCP',\n    action: d.action || d.eventName || d.event_type || d.type || 'unknown',\n    status: d.status || d.responseCode || d.outcome || 'unknown',\n    username: d.username || d.user || (d.userIdentity && d.userIdentity.userName) || d.actor || null,\n    user_agent: d.user_agent || d.userAgent || d.http_user_agent || null,\n    request_path: d.request_path || d.url || d.requestURI || d.path || null,\n    request_method: d.request_method || d.method || d.httpMethod || null,\n    response_code: parseInt(d.response_code || d.status_code || d.responseCode || 0),\n    bytes_sent: parseInt(d.bytes_sent || d.bytesSent || d.bytes || 0),\n    geo_country: d.geo_country || d.country || (d.geoip && d.geoip.country_name) || null,\n    geo_city: d.geo_city || d.city || (d.geoip && d.geoip.city_name) || null,\n    raw_log: JSON.stringify(d),\n    log_source: d.log_source || d.source || 'webhook',\n    severity_hint: d.severity || d.level || d.priority || null,\n    tags: d.tags || [],\n    metadata: { ingested_at: new Date().toISOString(), pipeline_version: '2.0.0', normalized: true }\n  };\n  const actionLower = (event.action || '').toLowerCase();\n  const statusLower = (event.status || '').toString().toLowerCase();\n  if (actionLower.includes('login') && (statusLower.includes('fail') || statusLower === '401')) {\n    event.event_category = 'authentication_failure';\n  } else if (actionLower.includes('login') && statusLower.includes('success')) {\n    event.event_category = 'authentication_success';\n  } else if (actionLower.includes('ssh') || actionLower.includes('rdp')) {\n    event.event_category = 'remote_access';\n  } else if (actionLower.includes('malware') || actionLower.includes('virus') || actionLower.includes('callback')) {\n    event.event_category = 'malware_detected';\n  } else if (actionLower.includes('scan') || actionLower.includes('probe') || actionLower.includes('recon')) {\n    event.event_category = 'reconnaissance';\n  } else if (actionLower.includes('escalat') || actionLower.includes('privilege')) {\n    event.event_category = 'privilege_escalation';\n  } else if (actionLower.includes('exfil') || actionLower.includes('data_transfer')) {\n    event.event_category = 'data_exfiltration';\n  } else if (event.response_code >= 400 && event.response_code < 500) {\n    event.event_category = 'client_error';\n  } else if (event.response_code >= 500) {\n    event.event_category = 'server_error';\n  } else {\n    event.event_category = 'general';\n  }\n  normalized.push({ json: event });\n}\nreturn normalized;"
+      },
+      "id": "1d37b57c-6e8b-443b-8c33-d42aafa339a2",
+      "name": "Normalize Event Schema",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes"
+            }
+          ]
+        }
+      },
+      "id": "42f27629-9023-4581-9be0-5e74137e2d14",
+      "name": "Poll Logs Every 5 Min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        912,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://webhook.site/bf8e738d-bbad-48e8-9138-f512b691d08b",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "061895a1-6a69-4ee8-ac95-04f473911d19",
+      "name": "Fetch Recent Application Logs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1136,
+        416
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst enriched = [];\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData.eventHistory) staticData.eventHistory = [];\nif (!staticData.processedIds) staticData.processedIds = [];\nif (!staticData.userGeoLog) staticData.userGeoLog = {};\nconst now = Date.now();\nconst TEN_MINUTES = 10 * 60 * 1000;\nconst FIVE_MINUTES = 5 * 60 * 1000;\nconst ONE_MINUTE = 60 * 1000;\nconst ONE_HOUR = 60 * 60 * 1000;\nstaticData.eventHistory = staticData.eventHistory.filter(e => (now - e.ts) < ONE_HOUR);\nif (staticData.processedIds.length > 10000) staticData.processedIds = staticData.processedIds.slice(-5000);\nfor (const item of items) {\n  const evt = item.json;\n  if (staticData.processedIds.includes(evt.event_id)) continue;\n  staticData.processedIds.push(evt.event_id);\n  const historyEntry = { ts: now, ip: evt.source_ip, action: evt.action, category: evt.event_category, user: evt.username, port: evt.destination_port, country: evt.geo_country };\n  staticData.eventHistory.push(historyEntry);\n  const ipHistory = staticData.eventHistory.filter(e => e.ip === evt.source_ip);\n  const recentIpEvents = ipHistory.filter(e => (now - e.ts) < TEN_MINUTES);\n  const veryRecentIpEvents = ipHistory.filter(e => (now - e.ts) < ONE_MINUTE);\n  const recentAuthFailures = recentIpEvents.filter(e => e.category === 'authentication_failure');\n  const isBruteForce = recentAuthFailures.length >= 5;\n  const recentPorts = ipHistory.filter(e => (now - e.ts) < FIVE_MINUTES).map(e => e.port).filter(Boolean);\n  const uniquePorts = [...new Set(recentPorts)];\n  const isPortScan = uniquePorts.length >= 20;\n  const isDDoSIndicator = veryRecentIpEvents.length >= 100;\n  let isGeoAnomaly = false;\n  if (evt.username && evt.geo_country) {\n    const userLog = staticData.userGeoLog[evt.username];\n    if (userLog && userLog.country !== evt.geo_country && (now - userLog.ts) < ONE_HOUR) isGeoAnomaly = true;\n    staticData.userGeoLog[evt.username] = { country: evt.geo_country, ts: now };\n  }\n  let anomalyScore = 0;\n  const detectedPatterns = [];\n  if (isBruteForce) { anomalyScore += 35; detectedPatterns.push('BRUTE_FORCE (' + recentAuthFailures.length + ' failures in 10min)'); }\n  if (isPortScan) { anomalyScore += 30; detectedPatterns.push('PORT_SCAN (' + uniquePorts.length + ' unique ports in 5min)'); }\n  if (isDDoSIndicator) { anomalyScore += 40; detectedPatterns.push('DDOS_INDICATOR (' + veryRecentIpEvents.length + ' requests in 1min)'); }\n  if (isGeoAnomaly) { anomalyScore += 25; detectedPatterns.push('GEO_IMPOSSIBLE_TRAVEL'); }\n  if (evt.event_category === 'privilege_escalation') { anomalyScore += 30; detectedPatterns.push('PRIVILEGE_ESCALATION'); }\n  if (evt.event_category === 'data_exfiltration') { anomalyScore += 35; detectedPatterns.push('DATA_EXFILTRATION'); }\n  if (evt.event_category === 'malware_detected') { anomalyScore += 40; detectedPatterns.push('MALWARE_DETECTED'); }\n  if (evt.event_category === 'authentication_failure') { anomalyScore += 10; detectedPatterns.push('AUTH_FAILURE'); }\n  if (evt.event_category === 'reconnaissance') { anomalyScore += 15; detectedPatterns.push('RECONNAISSANCE'); }\n  if (evt.event_category === 'remote_access' && evt.status !== 'success') { anomalyScore += 10; detectedPatterns.push('REMOTE_ACCESS_FAILURE'); }\n  anomalyScore = Math.min(anomalyScore, 100);\n  const needsInvestigation = anomalyScore >= 10 || detectedPatterns.length > 0;\n  enriched.push({ json: { ...evt, pattern_analysis: { anomaly_score: anomalyScore, detected_patterns: detectedPatterns, is_brute_force: isBruteForce, is_port_scan: isPortScan, is_ddos_indicator: isDDoSIndicator, is_geo_anomaly: isGeoAnomaly, recent_events_from_ip: recentIpEvents.length, needs_investigation: needsInvestigation } } });\n}\nreturn enriched;"
+      },
+      "id": "06cf2f05-4b32-4b82-a0b6-2784644d8efb",
+      "name": "Dedup and Pattern Detection",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1584,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "needs-investigation",
+              "leftValue": "={{ $json.pattern_analysis.needs_investigation }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f6e4fc84-9230-48cf-ac0d-adda45c35c46",
+      "name": "Filter Needs Investigation",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.3,
+      "position": [
+        1808,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.abuseipdb.com/api/v2/check",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "ipAddress",
+              "value": "={{ $json.source_ip }}"
+            },
+            {
+              "name": "maxAgeInDays",
+              "value": "90"
+            },
+            {
+              "name": "verbose",
+              "value": "true"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Key",
+              "value": "4713078f62665673440915e99c107748231c40c176ce4eac46ebb9e5ed0b4dbe53ce441af393b625"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "40e18006-7bed-4bf5-8936-4f7d4a9f2291",
+      "name": "AbuseIPDB IP Reputation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2032,
+        64
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $('Filter Needs Investigation').first().json;\nlet abuseipdb = { available: false, score: 0, reports: 0, is_whitelisted: false, isp: 'unknown', is_tor: false };\ntry {\n  const abuseData = $('AbuseIPDB IP Reputation').first().json;\n  const d = (abuseData && (abuseData.data || (abuseData.body && abuseData.body.data)));\n  if (d) abuseipdb = { available: true, score: d.abuseConfidenceScore || 0, reports: d.totalReports || 0, is_whitelisted: d.isWhitelisted || false, isp: d.isp || 'unknown', usage_type: d.usageType || 'unknown', domain: d.domain || 'unknown', country: d.countryCode || 'unknown', last_reported: d.lastReportedAt || null, is_tor: d.isTor || false };\n} catch(e) {}\nlet virustotal = { available: false, malicious: 0, suspicious: 0, harmless: 0, undetected: 0 };\ntry {\n  const vtData = $('VirusTotal IP Intelligence').first().json;\n  const attrs = vtData && ((vtData.data && vtData.data.attributes) || (vtData.body && vtData.body.data && vtData.body.data.attributes));\n  if (attrs) { const stats = attrs.last_analysis_stats || {}; virustotal = { available: true, malicious: stats.malicious || 0, suspicious: stats.suspicious || 0, harmless: stats.harmless || 0, undetected: stats.undetected || 0, reputation: attrs.reputation || 0, as_owner: attrs.as_owner || 'unknown', network: attrs.network || 'unknown', total_votes_malicious: (attrs.total_votes && attrs.total_votes.malicious) || 0 }; }\n} catch(e) {}\nlet greynoise = { available: false, classification: 'unknown', is_known_scanner: false, riot: false };\ntry {\n  const gnData = $('GreyNoise Scanner Check').first().json;\n  const d = gnData && (gnData.body || gnData);\n  if (d && d.classification) greynoise = { available: true, classification: d.classification || 'unknown', noise: d.noise || false, riot: d.riot || false, is_known_scanner: d.noise === true, name: d.name || 'unknown', link: d.link || null };\n} catch(e) {}\nlet geoip = { available: false, country: 'unknown', city: 'unknown' };\ntry {\n  const geoData = $('GeoIP Location Enrichment').first().json;\n  const d = geoData && (geoData.body || geoData);\n  if (d && d.country_name) geoip = { available: true, country: d.country_name || 'unknown', country_code: d.country_code || 'unknown', region: d.region || 'unknown', city: d.city || 'unknown', latitude: d.latitude || null, longitude: d.longitude || null, org: d.org || 'unknown', asn: d.asn || 'unknown', timezone: d.timezone || 'unknown' };\n} catch(e) {}\nlet composite = 0;\nlet confidenceSources = 0;\nif (abuseipdb.available) { composite += (abuseipdb.score / 100) * 40; confidenceSources++; }\nif (virustotal.available) { const total = virustotal.malicious + virustotal.harmless + virustotal.undetected + virustotal.suspicious; const vtScore = total > 0 ? Math.min((virustotal.malicious / total) * 100, 100) : 0; composite += (vtScore / 100) * 30; confidenceSources++; }\nif (greynoise.available) { let gnScore = 0; if (greynoise.classification === 'malicious') gnScore = 90; else if (greynoise.classification === 'unknown' && greynoise.noise) gnScore = 50; else if (greynoise.classification === 'benign' || greynoise.riot) gnScore = 5; composite += (gnScore / 100) * 20; confidenceSources++; }\ncomposite += (event.pattern_analysis.anomaly_score / 100) * 10;\nif (abuseipdb.is_tor) composite = Math.min(composite + 15, 100);\nconst confidenceLevel = confidenceSources >= 3 ? 'HIGH' : confidenceSources >= 2 ? 'MEDIUM' : confidenceSources >= 1 ? 'LOW' : 'NONE';\nreturn [{ json: { ...event, threat_intel: { abuseipdb, virustotal, greynoise, geoip, composite_score: Math.round(composite * 100) / 100, confidence_level: confidenceLevel, confidence_sources: confidenceSources, enrichment_timestamp: new Date().toISOString() } } }];"
+      },
+      "id": "5536fd29-1e0f-44c1-9ef0-54bcf1241d53",
+      "name": "Threat Intelligence Fusion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2256,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://www.virustotal.com/api/v3/ip_addresses/' + $json.source_ip }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-apikey",
+              "value": "fcc2fc6a65f360109230c34019c3f1e4554aad1a53095bb7426e6cdd19110862"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "b1b7d814-8954-4efc-903a-c145c0e5836d",
+      "name": "VirusTotal IP Intelligence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2032,
+        272
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://api.greynoise.io/v3/community/' + $json.source_ip }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "key",
+              "value": "EzST7ulQVolEPHoE5xHHdsXiRdPHPPBOhLfl0MkqpTkxXBtB7tzOibbEtTU69Yvd"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "4544397b-db1e-4cc6-abbd-45c13357d1d1",
+      "name": "GreyNoise Scanner Check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2032,
+        688
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://ipapi.co/' + $json.source_ip + '/json/' }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "f45bcbd7-d571-422d-bca2-055b5d141d4e",
+      "name": "GeoIP Location Enrichment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        2032,
+        896
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1. Pull data from the Fusion node\nconst event = $('Threat Intelligence Fusion').first().json;\n\n// 2. Pull data from the new AI Agent node\nconst aiRaw = $('AI Agent').first().json;\n\n// 3. Adjusted parsing to match the cleaner AI Agent output format\nlet aiAnalysis;\ntry {\n  const content = aiRaw.output || aiRaw.text || JSON.stringify(aiRaw);\n  const cleanContent = content.replace(/```json/g, '').replace(/```/g, '').trim();\n  aiAnalysis = typeof cleanContent === 'string' ? JSON.parse(cleanContent) : cleanContent;\n} catch(e) {\n  aiAnalysis = { severity: 'Medium', confidence: 0.3, recommended_action: 'ESCALATE_TO_HUMAN' };\n}\n\n// --- NEW CAPITALIZATION LOGIC ---\n// This takes 'CRITICAL' or 'critical' and turns it into 'Critical'\nif (aiAnalysis.severity) {\n  aiAnalysis.severity = aiAnalysis.severity.charAt(0).toUpperCase() + aiAnalysis.severity.slice(1).toLowerCase();\n}\n// --------------------------------\n\nconst guardrails = { applied: [], overridden: false, original_action: aiAnalysis.recommended_action, original_severity: aiAnalysis.severity };\nconst compositeScore = event.threat_intel.composite_score;\nconst confidenceSources = event.threat_intel.confidence_sources;\nconst aiConfidence = aiAnalysis.confidence || 0;\n\n// GR1: Block Threshold\nif (['BLOCK_IP', 'BLOCK_AND_ALERT'].includes(aiAnalysis.recommended_action) && (compositeScore < 70 || confidenceSources < 2)) {\n  aiAnalysis.recommended_action = 'ALERT_TEAM';\n  guardrails.applied.push('GR1: BLOCK downgraded');\n  guardrails.overridden = true;\n}\n\n// GR2: Critical Downgrade\n// Note: We check against 'Critical' now because of the transformation above\nif (aiAnalysis.severity === 'Critical' && event.pattern_analysis.anomaly_score < 50 && compositeScore < 60) {\n  aiAnalysis.severity = 'High';\n  guardrails.applied.push('GR2: Critical downgraded');\n  guardrails.overridden = true;\n}\n\n// GR3: Low Confidence\nif (aiConfidence < 0.5 && ['BLOCK_IP', 'BLOCK_AND_ALERT'].includes(aiAnalysis.recommended_action)) {\n  aiAnalysis.recommended_action = 'ESCALATE_TO_HUMAN';\n  guardrails.applied.push('GR3: Auto-action blocked');\n  guardrails.overridden = true;\n}\n\n// GR4: Whitelist Protection\nif (event.threat_intel.abuseipdb.is_whitelisted && ['BLOCK_IP', 'BLOCK_AND_ALERT'].includes(aiAnalysis.recommended_action)) {\n  aiAnalysis.recommended_action = 'ALERT_TEAM';\n  guardrails.applied.push('GR4: BLOCK prevented');\n  guardrails.overridden = true;\n}\n\n// GR5: RIOT Protection\nif (event.threat_intel.greynoise.riot === true && ['BLOCK_IP', 'BLOCK_AND_ALERT'].includes(aiAnalysis.recommended_action)) {\n  aiAnalysis.recommended_action = 'LOG_ONLY';\n  guardrails.applied.push('GR5: BLOCK prevented');\n  guardrails.overridden = true;\n}\n\n// GR6: Rate Limiting\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData.blockLog) staticData.blockLog = [];\nstaticData.blockLog = staticData.blockLog.filter(ts => ts > Date.now() - (60 * 60 * 1000));\n\nif (['BLOCK_IP', 'BLOCK_AND_ALERT'].includes(aiAnalysis.recommended_action)) {\n  if (staticData.blockLog.length >= 10) {\n    aiAnalysis.recommended_action = 'ESCALATE_TO_HUMAN';\n    guardrails.applied.push('GR6: Rate limit hit');\n    guardrails.overridden = true;\n  } else {\n    staticData.blockLog.push(Date.now());\n  }\n}\n\nif (guardrails.applied.length === 0) guardrails.applied.push('No guardrails triggered');\n\nreturn [{ json: { ...event, ai_analysis: aiAnalysis, guardrails, final_severity: aiAnalysis.severity, final_action: aiAnalysis.recommended_action, processing_pipeline: { timestamp: new Date().toISOString() } } }];"
+      },
+      "id": "36e7ff3f-f62e-41d8-a442-758fdad0c127",
+      "name": "Guardrail Enforcement Engine",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2832,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "{{ $json.severity }}",
+                    "rightValue": "Low",
+                    "operator": {
+                      "type": "string",
+                      "operation": "contains"
+                    },
+                    "id": "e3732fc7-7a0a-46ec-bc36-8c017429755c"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Low"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.severity }}",
+                    "rightValue": "Medium",
+                    "operator": {
+                      "type": "string",
+                      "operation": "contains"
+                    },
+                    "id": "a1da4659-c433-4de9-8193-a968f70c2bf2"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Medium"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.severity }}",
+                    "rightValue": "High",
+                    "operator": {
+                      "type": "string",
+                      "operation": "contains"
+                    },
+                    "id": "c274e1d9-7a1c-4723-ab40-383d9fc1ec47"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "High"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.severity }}",
+                    "rightValue": "Critical",
+                    "operator": {
+                      "type": "string",
+                      "operation": "contains"
+                    },
+                    "id": "8dd0c88d-42f2-4467-8e26-b299d4dfdb91"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Critical"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "bfafa8c4-9b31-466d-b371-82e9896a3bcd",
+      "name": "Route by Severity",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        3056,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $input.first().json;\nconst ai = event.ai_analysis || {};\nconst ti = event.threat_intel || {};\nconst incidentId = 'INC-' + Date.now();\nconst ts = new Date().toISOString();\n\nconst report = {\n  header: {\n    title: 'ℹ️ LOW SEVERITY EVENT',\n    incident_id: incidentId,\n    timestamp: ts,\n    severity: 'LOW',\n    action: 'LOGGED',\n    disposition: 'No action required'\n  },\n  summary: ai.executive_summary || ai.reasoning || 'Low severity event logged for monitoring',\n  event_details: {\n    source_ip: event.source_ip,\n    event_category: event.event_category,\n    action: event.action,\n    status: event.status,\n    composite_score: (ti.composite_score || 0) + '/100'\n  },\n  guardrails: event.guardrails || {},\n  metadata: {\n    pipeline_version: '2.0.0',\n    agent: 'AI SOC Analyst v2.0'\n  }\n};\n\nconst formatted = JSON.stringify(report, null, 2);\n\nreturn [{ json: { incident_id: incidentId, severity: 'LOW', action_taken: 'LOGGED', report_json: report, report_text: formatted, summary: ai.executive_summary || ai.reasoning || 'Low severity event logged', source_ip: event.source_ip, event_category: event.event_category, timestamp: ts, disposition: 'No action required', guardrails: event.guardrails } }];"
+      },
+      "id": "94ba6b03-a5fc-411b-b800-b89a308699b8",
+      "name": "Log Low Severity Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3280,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $input.first().json;\nconst ai = event.ai_analysis || {};\nconst ti = event.threat_intel || {};\nconst pa = event.pattern_analysis || {};\nconst incidentId = 'INC-' + Date.now();\nconst ts = new Date().toISOString();\n\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData.watchlist) staticData.watchlist = [];\nstaticData.watchlist.push({ ip: event.source_ip, added: Date.now(), reason: ai.executive_summary || ai.reasoning || 'Medium severity — monitor', expires: Date.now() + (24 * 60 * 60 * 1000) });\nstaticData.watchlist = staticData.watchlist.filter(w => w.expires > Date.now());\n\nconst report = {\n  header: {\n    title: '⚠️ MEDIUM SEVERITY EVENT',\n    incident_id: incidentId,\n    timestamp: ts,\n    severity: 'MEDIUM',\n    action: 'WATCHLISTED',\n    disposition: 'Added to 24-hour watchlist'\n  },\n  summary: ai.executive_summary || ai.reasoning || 'Medium severity event — monitoring for 24 hours',\n  event_details: {\n    source_ip: event.source_ip,\n    event_category: event.event_category,\n    action: event.action,\n    status: event.status,\n    username: event.username || 'N/A',\n    composite_score: (ti.composite_score || 0) + '/100',\n    confidence_level: ti.confidence_level || 'N/A'\n  },\n  watchlist_info: {\n    watchlist_size: staticData.watchlist.length,\n    monitoring_duration: '24 hours',\n    expires_at: new Date(Date.now() + (24 * 60 * 60 * 1000)).toISOString()\n  },\n  pattern_analysis: {\n    anomaly_score: (pa.anomaly_score || 0) + '/100',\n    detected_patterns: (pa.detected_patterns || [])\n  },\n  ai_analysis: {\n    reasoning: ai.reasoning || 'N/A',\n    confidence: ((ai.confidence || 0) * 100).toFixed(1) + '%'\n  },\n  guardrails: event.guardrails || {},\n  metadata: {\n    pipeline_version: '2.0.0',\n    agent: 'AI SOC Analyst v2.0'\n  }\n};\n\nconst formatted = JSON.stringify(report, null, 2);\n\nreturn [{ json: { incident_id: incidentId, severity: 'MEDIUM', action_taken: 'WATCHLISTED', report_json: report, report_text: formatted, summary: ai.executive_summary || ai.reasoning || 'Medium severity event — added to watchlist', source_ip: event.source_ip, event_category: event.event_category, watchlist_size: staticData.watchlist.length, timestamp: ts, disposition: 'Added to 24h watchlist', guardrails: event.guardrails } }];"
+      },
+      "id": "97d9fa97-6307-47b4-a49d-7721146e408e",
+      "name": "Watchlist and Log Medium Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3280,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $input.first().json;\nconst ai = event.ai_analysis || {};\nconst ti = event.threat_intel || {};\nconst pa = event.pattern_analysis || {};\nconst incidentId = 'INC-' + Date.now();\nconst ts = new Date().toISOString();\n\nconst report = {\n  header: {\n    title: '🔴 HIGH SEVERITY SECURITY INCIDENT',\n    incident_id: incidentId,\n    timestamp: ts,\n    severity: 'HIGH',\n    action: event.final_action\n  },\n  executive_summary: ai.executive_summary || ai.reasoning || 'High severity security event detected',\n  threat_details: {\n    source_ip: event.source_ip,\n    event_category: event.event_category,\n    action: event.action,\n    status: event.status,\n    username: event.username || 'N/A',\n    composite_score: (ti.composite_score || 0) + '/100',\n    confidence_level: ti.confidence_level || 'N/A',\n    confidence_sources: ti.confidence_sources || 0\n  },\n  threat_intelligence: {\n    abuseipdb: {\n      score: ((ti.abuseipdb && ti.abuseipdb.score) || 0) + '/100',\n      reports: (ti.abuseipdb && ti.abuseipdb.reports) || 0,\n      isp: (ti.abuseipdb && ti.abuseipdb.isp) || 'Unknown',\n      country: (ti.abuseipdb && ti.abuseipdb.country) || 'Unknown'\n    },\n    virustotal: {\n      malicious: (ti.virustotal && ti.virustotal.malicious) || 0,\n      suspicious: (ti.virustotal && ti.virustotal.suspicious) || 0,\n      harmless: (ti.virustotal && ti.virustotal.harmless) || 0\n    },\n    greynoise: {\n      classification: (ti.greynoise && ti.greynoise.classification) || 'Unknown',\n      is_known_scanner: (ti.greynoise && ti.greynoise.is_known_scanner) || false\n    },\n    geolocation: {\n      country: (ti.geoip && ti.geoip.country) || 'Unknown',\n      city: (ti.geoip && ti.geoip.city) || 'Unknown',\n      org: (ti.geoip && ti.geoip.org) || 'Unknown'\n    }\n  },\n  pattern_analysis: {\n    anomaly_score: (pa.anomaly_score || 0) + '/100',\n    detected_patterns: (pa.detected_patterns || []),\n    is_brute_force: pa.is_brute_force || false,\n    is_port_scan: pa.is_port_scan || false,\n    is_ddos_indicator: pa.is_ddos_indicator || false,\n    is_geo_anomaly: pa.is_geo_anomaly || false\n  },\n  ai_analysis: {\n    reasoning: ai.reasoning || 'N/A',\n    confidence: ((ai.confidence || 0) * 100).toFixed(1) + '%',\n    mitre_attack: (ai.mitre_attack_techniques || []),\n    recommended_action: ai.recommended_action || event.final_action\n  },\n  guardrails: {\n    overridden: (event.guardrails && event.guardrails.overridden) || false,\n    applied: (event.guardrails && event.guardrails.applied) || [],\n    original_severity: (event.guardrails && event.guardrails.original_severity) || 'N/A',\n    original_action: (event.guardrails && event.guardrails.original_action) || 'N/A'\n  },\n  metadata: {\n    pipeline_version: '2.0.0',\n    agent: 'AI SOC Analyst v2.0',\n    compliance: ['NIST-CSF', 'SOC2-CC7.2', 'ISO27001-A.16']\n  }\n};\n\nconst formatted = JSON.stringify(report, null, 2);\n\nreturn [{ json: { incident_id: incidentId, severity: 'HIGH', action_taken: event.final_action, report_json: report, report_text: formatted, source_ip: event.source_ip, event_category: event.event_category, ai_summary: ai.executive_summary || ai.reasoning || 'N/A', composite_score: ti.composite_score || 0, mitre_techniques: ai.mitre_attack_techniques || [], timestamp: ts, auto_blocked: false, guardrails: event.guardrails, full_event: event } }];"
+      },
+      "id": "647244cf-fc34-4375-952b-74f16be3a5c5",
+      "name": "Generate HIGH Incident Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3280,
+        608
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $input.first().json;\nconst ai = event.ai_analysis || {};\nconst ti = event.threat_intel || {};\nconst pa = event.pattern_analysis || {};\nconst incidentId = 'INC-' + Date.now();\nconst ts = new Date().toISOString();\nconst autoBlock = ['BLOCK_IP', 'BLOCK_AND_ALERT'].includes(event.final_action);\n\nconst report = {\n  header: {\n    alert_level: '🚨 IMMEDIATE ACTION REQUIRED 🚨',\n    title: 'CRITICAL SEVERITY SECURITY INCIDENT',\n    incident_id: incidentId,\n    timestamp: ts,\n    severity: 'CRITICAL',\n    action: event.final_action,\n    auto_blocked: autoBlock\n  },\n  executive_summary: ai.executive_summary || ai.reasoning || 'Critical security threat detected requiring immediate attention',\n  threat_details: {\n    source_ip: event.source_ip,\n    event_category: event.event_category,\n    action: event.action,\n    status: event.status,\n    username: event.username || 'N/A',\n    request_path: event.request_path || 'N/A',\n    composite_score: (ti.composite_score || 0) + '/100 (CRITICAL THRESHOLD)',\n    confidence_level: ti.confidence_level || 'N/A',\n    confidence_sources: ti.confidence_sources || 0\n  },\n  threat_intelligence: {\n    abuseipdb: {\n      score: ((ti.abuseipdb && ti.abuseipdb.score) || 0) + '/100',\n      reports: (ti.abuseipdb && ti.abuseipdb.reports) || 0,\n      isp: (ti.abuseipdb && ti.abuseipdb.isp) || 'Unknown',\n      country: (ti.abuseipdb && ti.abuseipdb.country) || 'Unknown',\n      is_tor: (ti.abuseipdb && ti.abuseipdb.is_tor) || false,\n      is_whitelisted: (ti.abuseipdb && ti.abuseipdb.is_whitelisted) || false\n    },\n    virustotal: {\n      malicious: (ti.virustotal && ti.virustotal.malicious) || 0,\n      suspicious: (ti.virustotal && ti.virustotal.suspicious) || 0,\n      harmless: (ti.virustotal && ti.virustotal.harmless) || 0,\n      undetected: (ti.virustotal && ti.virustotal.undetected) || 0\n    },\n    greynoise: {\n      classification: (ti.greynoise && ti.greynoise.classification) || 'Unknown',\n      is_known_scanner: (ti.greynoise && ti.greynoise.is_known_scanner) || false,\n      riot: (ti.greynoise && ti.greynoise.riot) || false\n    },\n    geolocation: {\n      country: (ti.geoip && ti.geoip.country) || 'Unknown',\n      city: (ti.geoip && ti.geoip.city) || 'Unknown',\n      org: (ti.geoip && ti.geoip.org) || 'Unknown',\n      asn: (ti.geoip && ti.geoip.asn) || 'Unknown'\n    }\n  },\n  pattern_analysis: {\n    anomaly_score: (pa.anomaly_score || 0) + '/100',\n    detected_patterns: (pa.detected_patterns || []),\n    attack_indicators: {\n      brute_force: pa.is_brute_force || false,\n      port_scan: pa.is_port_scan || false,\n      ddos_indicator: pa.is_ddos_indicator || false,\n      geo_anomaly: pa.is_geo_anomaly || false\n    },\n    recent_events_from_ip: pa.recent_events_from_ip || 0\n  },\n  ai_analysis: {\n    reasoning: ai.reasoning || 'N/A',\n    confidence: ((ai.confidence || 0) * 100).toFixed(1) + '%',\n    mitre_attack_techniques: (ai.mitre_attack_techniques || []),\n    recommended_action: ai.recommended_action || event.final_action,\n    risk_factors: (ai.risk_factors || []),\n    ioc_indicators: (ai.ioc_indicators || [])\n  },\n  guardrails: {\n    overridden: (event.guardrails && event.guardrails.overridden) || false,\n    applied: (event.guardrails && event.guardrails.applied) || [],\n    original_severity: (event.guardrails && event.guardrails.original_severity) || 'N/A',\n    original_action: (event.guardrails && event.guardrails.original_action) || 'N/A'\n  },\n  response_actions: {\n    immediate: autoBlock ? ['IP automatically blocked via firewall', 'Security team alerted', 'Incident logged for compliance'] : ['Manual review required', 'Security team alerted', 'Incident logged for compliance'],\n    recommended_followup: (ai.recommended_followup || ['Investigate source IP', 'Review related events', 'Update threat intelligence'])\n  },\n  metadata: {\n    pipeline_version: '2.0.0',\n    agent: 'AI SOC Analyst v2.0',\n    compliance: ['NIST-CSF', 'SOC2-CC7.2', 'ISO27001-A.16'],\n    requires_human_review: true\n  }\n};\n\nconst formatted = JSON.stringify(report, null, 2);\n\nreturn [{ json: { incident_id: incidentId, severity: 'CRITICAL', action_taken: event.final_action, report_json: report, report_text: formatted, source_ip: event.source_ip, event_category: event.event_category, request_path: event.request_path || 'N/A', ai_summary: ai.executive_summary || ai.reasoning || 'N/A', composite_score: ti.composite_score || 0, mitre_techniques: ai.mitre_attack_techniques || [], timestamp: ts, auto_blocked: autoBlock, guardrails: event.guardrails, full_event: event } }];"
+      },
+      "id": "95794c7e-4411-4e33-8589-34ab1a79df87",
+      "name": "Generate CRITICAL Incident Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3280,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "for (const item of $input.all()) {\n  if (item.json.body) {\n    item.json = item.json.body;\n  }\n}\nreturn $input.all();"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1136,
+        608
+      ],
+      "id": "4cd823f6-7c6c-4cc7-bf6a-762e013bdfca",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "\"You are an expert SOC Analyst. Review the incoming security event and the fused threat intelligence data. You must analyze the data and output a strictly formatted JSON response containing:\n\n'final_severity' (Must be EXACTLY: Low, Medium, High, or Critical)\n\n'confidence' (0.0 to 1.0)\n\n'reasoning' (A short explanation of why you chose that severity).\"\n\n\"Return ONLY a JSON object like this: {\"severity\": \"High\", \"confidence\": 0.9, \"recommended_action\": \"ALERT_TEAM\"}. Do not include any conversational text.\"",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        2480,
+        512
+      ],
+      "id": "d067d633-f396-47b6-a938-eec4c236f3c5",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini"
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        2560,
+        736
+      ],
+      "id": "8a3c281a-bc00-4870-9382-e72e23ca4554",
+      "name": "OpenAI Chat Model",
+      "credentials": {
+        "openAiApi": {
+          "id": "uu8lgrudrHbgzBHm",
+          "name": "n8n free OpenAI API credits"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'processed', audit_id: $json.audit_id, incident_id: $json.incident_id, severity: $json.severity, action_taken: $json.action_taken, agent: 'AI SOC Analyst v2.0', pipeline_version: '2.0.0', timestamp: $now.toISO() }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "bee88e07-d5c2-4df7-bd23-46fe630008d0",
+      "name": "Webhook Acknowledgement",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        4176,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://webhook.site/bf8e738d-bbad-48e8-9138-f512b691d08b",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "audit_id",
+              "value": "={{ $json.audit_id }}"
+            },
+            {
+              "name": "incident_id",
+              "value": "={{ $json.incident_id }}"
+            },
+            {
+              "name": "severity",
+              "value": "={{ $json.severity }}"
+            },
+            {
+              "name": "action_taken",
+              "value": "={{ $json.action_taken }}"
+            },
+            {
+              "name": "source_ip",
+              "value": "={{ $json.source_ip }}"
+            },
+            {
+              "name": "timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "compliance_frameworks",
+              "value": "={{ JSON.stringify($json.compliance_frameworks) }}"
+            },
+            {
+              "name": "guardrails_overridden",
+              "value": "={{ $json.guardrails_overridden }}"
+            },
+            {
+              "name": "pipeline_version",
+              "value": "={{ $json.pipeline_version }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "352ecb4c-b68c-4670-927f-f9464a7f0f4f",
+      "name": "Persist Audit Log to DB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        3952,
+        416
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://webhook.site/bf8e738d-bbad-48e8-9138-f512b691d08b",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "ip",
+              "value": "={{ $json.source_ip }}"
+            },
+            {
+              "name": "reason",
+              "value": "={{ 'Automated block — Incident: ' + $json.incident_id + ' Score: ' + $json.composite_score + '/100' }}"
+            },
+            {
+              "name": "duration",
+              "value": "3600"
+            },
+            {
+              "name": "agent",
+              "value": "ai-soc-agent-v2"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "fc2cb76d-7c34-46a0-a4ac-749a4ece7996",
+      "name": "Block IP via Firewall API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        3952,
+        608
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.auto_blocked }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d600d31b-abab-4d58-b362-d9f05b547371",
+      "name": "Check Auto Block Approved",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.3,
+      "position": [
+        3728,
+        608
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst auditEntries = [];\nfor (const item of items) {\n  const d = item.json;\n  auditEntries.push({ json: { audit_id: 'AUD-' + Date.now() + '-' + Math.random().toString(36).substr(2,6), incident_id: d.incident_id || 'N/A', timestamp: new Date().toISOString(), event_type: 'SECURITY_EVENT_PROCESSED', severity: d.severity || d.final_severity || 'UNKNOWN', source_ip: d.source_ip || 'N/A', action_taken: d.action_taken || d.final_action || 'NONE', guardrails_overridden: (d.guardrails && d.guardrails.overridden) || false, guardrails_applied: (d.guardrails && d.guardrails.applied) || [], ai_confidence: (d.ai_analysis && d.ai_analysis.confidence) || null, composite_score: (d.threat_intel && d.threat_intel.composite_score) || d.composite_score || null, pipeline_version: '2.0.0', agent_id: 'ai-soc-agent-v2', compliance_frameworks: ['NIST-CSF', 'SOC2-CC7.2', 'ISO27001-A.16'], data_classification: 'INTERNAL', retention_days: 365 } });\n}\nreturn auditEntries;"
+      },
+      "id": "a99d2e4c-2909-4e8b-b75c-d08e14e1b5c5",
+      "name": "Compliance Audit Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3504,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1SwhXP0jm7PuAM0kcs2MaXjeGrI2AbiGOsgtL3yppw9E",
+          "mode": "list",
+          "cachedResultName": "SOC",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1SwhXP0jm7PuAM0kcs2MaXjeGrI2AbiGOsgtL3yppw9E/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Sheet1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1SwhXP0jm7PuAM0kcs2MaXjeGrI2AbiGOsgtL3yppw9E/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": true,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "id": "f1a585ef-f7c4-4f83-bf02-e279a2a85a2c",
+      "name": "Export to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        3728,
+        416
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "bEwQ65YhEWmCJWHv",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Receive Security Event": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Event Schema": {
+      "main": [
+        [
+          {
+            "node": "Dedup and Pattern Detection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Poll Logs Every 5 Min": {
+      "main": [
+        [
+          {
+            "node": "Fetch Recent Application Logs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Recent Application Logs": {
+      "main": [
+        [
+          {
+            "node": "Normalize Event Schema",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedup and Pattern Detection": {
+      "main": [
+        [
+          {
+            "node": "Filter Needs Investigation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Needs Investigation": {
+      "main": [
+        [
+          {
+            "node": "AbuseIPDB IP Reputation",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "VirusTotal IP Intelligence",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "GreyNoise Scanner Check",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "GeoIP Location Enrichment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AbuseIPDB IP Reputation": {
+      "main": [
+        [
+          {
+            "node": "Threat Intelligence Fusion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Threat Intelligence Fusion": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VirusTotal IP Intelligence": {
+      "main": [
+        [
+          {
+            "node": "Threat Intelligence Fusion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GreyNoise Scanner Check": {
+      "main": [
+        [
+          {
+            "node": "Threat Intelligence Fusion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GeoIP Location Enrichment": {
+      "main": [
+        [
+          {
+            "node": "Threat Intelligence Fusion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardrail Enforcement Engine": {
+      "main": [
+        [
+          {
+            "node": "Route by Severity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Severity": {
+      "main": [
+        [
+          {
+            "node": "Log Low Severity Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Watchlist and Log Medium Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Generate HIGH Incident Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Generate CRITICAL Incident Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Low Severity Event": {
+      "main": [
+        [
+          {
+            "node": "Compliance Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Watchlist and Log Medium Event": {
+      "main": [
+        [
+          {
+            "node": "Compliance Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate HIGH Incident Report": {
+      "main": [
+        [
+          {
+            "node": "Compliance Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate CRITICAL Incident Report": {
+      "main": [
+        [
+          {
+            "node": "Compliance Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Normalize Event Schema",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Guardrail Enforcement Engine",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persist Audit Log to DB": {
+      "main": [
+        [
+          {
+            "node": "Webhook Acknowledgement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Auto Block Approved": {
+      "main": [
+        [
+          {
+            "node": "Block IP via Firewall API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compliance Audit Log": {
+      "main": [
+        [
+          {
+            "node": "Check Auto Block Approved",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Export to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Export to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Persist Audit Log to DB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "dc8928dd-dc5e-4536-9a17-39bf07dcaae0",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "6ec821cc64f241d08d1bf2edc1293c3ed2f3753c72d62307a56516b2eda726ee"
+  },
+  "id": "7WLfkYUyUItNVYCZ",
+  "tags": [
+    {
+      "updatedAt": "2026-04-18T18:41:45.409Z",
+      "createdAt": "2026-04-18T18:41:45.409Z",
+      "id": "tS6MYN46I5mSHpCL",
+      "name": "soc"
+    }
+  ]
+}
